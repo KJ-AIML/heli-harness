@@ -682,24 +682,43 @@ function withoutRedirections(words) {
 const GIT_TAG_LIST_OPTIONS = new Set(["list", "contains", "no-contains", "points-at", "merged", "no-merged", "verify"]);
 const GIT_TAG_WRITE_OPTIONS = new Set(["annotate", "sign", "local-user", "force", "delete", "message", "file", "edit", "cleanup", "create-reflog", "trailer"]);
 
-/** `git tag` that lists or verifies tags: bare, or with a list/verify option (`-l`, `-n5`, `--contains`, `-v`) and no option that writes one. */
+// Options that only shape a listing (`git tag --sort=-v:refname`, `--format`, `-i`). `git tag` with no tag name lists, so
+// with one of these and no name it is a listing; next to a name, git ignores them and creates the tag, which needs approval.
+const GIT_TAG_SHAPE_OPTIONS = new Set(["sort", "format", "column", "no-column", "color", "no-color", "ignore-case", "omit-empty"]);
+// The shape options whose value may be the next word (`--sort -v:refname`).
+const GIT_TAG_SHAPE_WITH_VALUE = new Set(["sort", "format"]);
+
+/**
+ * `git tag` that lists or verifies tags: bare, with a list/verify option (`-l`, `-n5`, `--contains`, `-v`) and no option that
+ * writes one, or with only listing-shape options (`--sort`, `--format`, `-i`) and no tag name.
+ */
 function gitTagReadOnly(rest) {
 	const words = withoutRedirections(rest);
 	if (!words.length) return true;
 	let reads = false;
-	for (const word of words) {
+	let shaped = false;
+	let names = 0;
+	for (let index = 0; index < words.length; index += 1) {
+		const word = words[index];
 		if (word.startsWith("--")) {
 			const name = word.slice(2).split("=")[0];
 			if (GIT_TAG_WRITE_OPTIONS.has(name)) return false;
 			if (GIT_TAG_LIST_OPTIONS.has(name)) reads = true;
+			else if (GIT_TAG_SHAPE_OPTIONS.has(name)) {
+				shaped = true;
+				if (GIT_TAG_SHAPE_WITH_VALUE.has(name) && !word.includes("=")) index += 1;
+			}
 		} else if (/^-[a-z0-9]+$/.test(word)) {
 			const letters = word.slice(1);
 			if (/^n\d*$/.test(letters)) reads = true;
 			else if (/[asufdme]/.test(letters)) return false; // -a -s -u -f/-F -d -m -e, alone or clustered
 			else if (/[lv]/.test(letters)) reads = true;
+			else if (/^i+$/.test(letters)) shaped = true;
+		} else {
+			names += 1;
 		}
 	}
-	return reads;
+	return reads || (shaped && names === 0);
 }
 
 /** `npm publish --dry-run`: the last word that sets the dry run turns it on. */
@@ -940,10 +959,21 @@ function privilegedHeliCommand(args) {
 	return null;
 }
 
+// Privilege commands whose help an agent may read: the CLI prints help before it runs any command (bin/heli.mjs, since
+// 2026-10), and each of these also refuses a non-terminal caller (assertHumanTerminal), so even an older CLI that ran
+// the command instead would refuse the agent. The other privilege commands keep no exception.
+const HELP_READABLE_PRIVILEGE = new Set(["grant issue", "run approve", "governance set", "yolo on", "yolo enable"]);
+
+/** `heli grant issue --help`: the command and subcommand and one help flag, nothing else. */
+function privilegeHelpOnly(args) {
+	if (args.length !== 3 || !HELP_READABLE_PRIVILEGE.has(`${args[0]} ${args[1]}`)) return false;
+	return args[2] === "--help" || args[2] === "-h";
+}
+
 function heliPrivilegeCommand(tokens) {
 	for (const args of heliCliInvocations(tokens)) {
 		const found = privilegedHeliCommand(args);
-		if (found) return found;
+		if (found && !privilegeHelpOnly(args)) return found;
 	}
 	return false;
 }
@@ -1175,6 +1205,68 @@ export function gitPushDestinations(analysis, { plainText = false } = {}) {
 		}
 	}
 	return [...seen.values()];
+}
+
+/** The `git -C <dir>` values of the first git word in `words` that runs `subcommand` (raw words: `-C` is not `-c`). */
+function gitDirectoryOptions(words, subcommands) {
+	for (let i = 0; i < words.length; i += 1) {
+		if (programName(words[i]) !== "git") continue;
+		const dirs = [];
+		let j = i + 1;
+		while (j < words.length && words[j].startsWith("-")) {
+			const option = words[j];
+			if (option === "-C") dirs.push(words[j + 1] ?? "");
+			j += !option.includes("=") && GIT_OPTIONS_WITH_VALUE.has(option.toLowerCase()) ? 2 : 1;
+		}
+		if (subcommands.has(String(words[j] ?? "").toLowerCase())) return dirs;
+	}
+	return [];
+}
+
+/** The `-R owner/name` / `--repo owner/name` a gh or glab command names, or null. */
+function forgeRepository(words) {
+	for (let i = 0; i < words.length; i += 1) {
+		const word = words[i];
+		if (word === "-R" || word === "--repo") return words[i + 1] ?? null;
+		if (word.startsWith("--repo=")) return word.slice("--repo=".length) || null;
+		if (/^-R\S+/.test(word)) return word.slice(2);
+	}
+	return null;
+}
+
+const GIT_REMOTE_WRITE_SUBCOMMANDS = new Set(["push", "subtree"]);
+
+/**
+ * Where each remote git write of a command runs, for the grant check (it is for the repository written, not the folder the
+ * agent's shell is in): the `cd` words before it in the same command (read as shellWriteTargets reads them: every `cd` as if
+ * it succeeded, in order) followed by its own `git -C <dir>` words, and for `gh`/`glab` the `-R/--repo` it names. Words are
+ * as written, never expanded (`$DIR`, `~user` and wildcards are for the caller to refuse to resolve). One entry per remote
+ * write, from the reading bash uses when there is one.
+ * @returns {Array<{ form: string, dirs: string[], repo: string|null }>}
+ */
+export function remoteGitWriteLocations(analysis) {
+	const found = { posix: [], windows: [] };
+	const chains = { posix: [], windows: [] };
+	for (const segment of analysis.sequence ?? analysis.segments) {
+		const { dialect } = segment;
+		const words = segment.rawTokens;
+		const commandAt = commandWordAt(words);
+		if (CD_PROGRAMS.has(programName(words[commandAt]))) {
+			const dir = cdArgument(words, dialect, commandAt);
+			if (dir) chains[dialect] = [...chains[dialect], dir];
+			continue;
+		}
+		for (const form of REMOTE_GIT_WRITES) {
+			if (!commandMatchesRuleTokens(segment.tokens, form)) continue;
+			const git = form[0] === "git";
+			found[dialect].push({
+				form: form.join(" "),
+				dirs: [...chains[dialect], ...(git ? gitDirectoryOptions(words, GIT_REMOTE_WRITE_SUBCOMMANDS) : [])],
+				repo: git ? null : forgeRepository(words),
+			});
+		}
+	}
+	return found.posix.length ? found.posix : found.windows;
 }
 
 export function hardDenyReason(match) {

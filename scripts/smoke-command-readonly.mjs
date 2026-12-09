@@ -49,6 +49,13 @@ for (const [command, id] of [
 	["git tag -F notes.txt v1", "git-tag"],
 	["git -C repo tag v2", "git-tag"],
 	["git tag --help v1", "git-tag"], // --help is only help on its own
+	// Listing-shape options next to a tag name: git ignores them and creates the tag.
+	["git tag --sort=-v:refname v1", "git-tag"],
+	["git tag --sort -v:refname v1", "git-tag"],
+	["git tag --format='%(refname)' v1 HEAD", "git-tag"],
+	["git tag -i v1", "git-tag"],
+	["git tag --sort=-v:refname -a v1 -m x", "git-tag"],
+	["git tag --no-sign", "git-tag"], // an option the reading does not know is not a listing
 	["npm version patch", "npm-version"],
 	["npm version 1.2.3", "npm-version"],
 	["npm version --json patch", "npm-version"],
@@ -91,6 +98,14 @@ for (const command of [
 	"git -C repo tag -l",
 	"git tag --help",
 	"git tag -l | head -5",
+	// With no tag name `git tag` lists, so options that only shape the listing keep it a listing.
+	"git tag --sort=-creatordate",
+	"git tag --sort -v:refname",
+	"git tag --sort=-v:refname | head -3",
+	"git tag --format='%(refname:short) %(creatordate)'",
+	"git tag --column",
+	"git tag -i --sort=refname",
+	"git tag --color=never --ignore-case",
 	"npm version",
 	"npm version --json",
 	"npm version > versions.txt",
@@ -133,5 +148,22 @@ const tag = run("git tag v9");
 assert.equal(tag.deny, true);
 assert.equal(tag.code, "TIER_APPROVAL_REQUIRED");
 assert.match(tag.reason, /command\.approval\.git-tag/);
+
+// The help of a privilege command an agent may read (the CLI prints help before it runs anything, and each of these also
+// refuses a caller without a terminal): exactly `<command> <sub> --help|-h`. Anything more is still the command.
+for (const command of ["heli grant issue --help", "heli grant issue -h", "heli run approve --help", "heli governance set --help", "heli yolo on --help", "node .heli-harness/heli.mjs grant issue --help"]) {
+	assert.deepEqual(evaluateCommandRules(dir, command, {}).hardDenies.map((match) => match.id), [], `${command} is help`);
+}
+for (const command of [
+	"heli grant issue",
+	"heli grant issue --action git.push --help",
+	"heli grant issue --help --action git.push",
+	"heli grant issue --help; heli grant issue --action git.push",
+	"heli task takeover --help",
+	"heli uninstall --help",
+	"heli pull --accept-policy-changes --help",
+]) {
+	assert.deepEqual(evaluateCommandRules(dir, command, {}).hardDenies.map((match) => match.id), ["heli-privileged-command"], `${command} stays a privilege command`);
+}
 
 console.log("command read-only forms smoke ok");

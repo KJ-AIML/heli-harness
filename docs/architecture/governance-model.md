@@ -132,8 +132,8 @@ A grant carries governance-relevant scope:
 - action selector (`git.push`, `env.write`, `command.approval.<rule-id>`; a trailing `*` matches a family);
 - resource selector (a worktree, or `workspace` for every resource of the workspace);
 - optional execution scope (`--execution` pins one checkout; by default any checkout of the workspace on this machine);
-- optional host-session binding (`--scope session`);
-- created/expiry time (`--minutes`; `--scope time` defaults to 60 minutes);
+- optional host-session binding (`--scope session`; with no `--session` or `HELI_SESSION_ID`, the active agent session most recently seen in the last 30 minutes, nearest the resource's folder first);
+- created/expiry time (`--minutes N`; `--minutes` without `--scope` issues a `time` grant; `--scope time` defaults to 60 minutes; `--scope once --minutes N` is one use that expires after N minutes);
 - end condition: one use (`--scope once`) or reusable until expiry or revocation;
 - optional constraint on what the call does beyond its action (today `git-push`, from an approved run: which remote and branches, unforced, and the sha256 of the plan it was approved with);
 - revocation state.

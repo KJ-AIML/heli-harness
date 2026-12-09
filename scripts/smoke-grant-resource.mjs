@@ -20,6 +20,7 @@ import { linkProject } from "../lib/cli/link.mjs";
 import { setupHeli } from "../lib/cli/setup.mjs";
 import { resolveWorktreeRoot } from "../lib/concurrency/paths.mjs";
 import { resourceIdForWorktree } from "../lib/concurrency/resource-authority.mjs";
+import { discoverWorkspaceRepos } from "../.heli-harness/adapters/shared/concurrency/workspace-repos.mjs";
 import { evaluatePreToolUse } from "../.heli-harness/adapters/shared/hook-core.mjs";
 import { scrubHeliProcessEnv } from "./lib/hermetic-env.mjs";
 
@@ -93,5 +94,37 @@ assert.equal(push(app).deny, false);
 grant(["--action", "git.push", "--resource", issued.resource.id, project]);
 assert.equal(push(app).deny, false);
 assert.throws(() => grant(["--action", "git.push", "--resource", outside, project]), (error) => error.code === "RESOURCE_OUTSIDE_WORKSPACE");
+
+// 5. The grant is for the repository a push writes, not the folder the agent's shell is in (field report 2026-12): the
+//    same push used to pass or fail depending on the cwd, and a grant for one repository paid for `git -C <other> push`.
+const lib = join(project, "repos", "lib");
+mkdirSync(lib, { recursive: true });
+const git = (...args) => assert.equal(spawnSync("git", args, { encoding: "utf8" }).status, 0, args.join(" "));
+git("init", "-q", lib);
+git("-C", app, "remote", "add", "origin", "https://github.com/acme/app.git");
+git("-C", lib, "remote", "add", "origin", "git@github.com:acme/lib.git");
+discoverWorkspaceRepos(project, { env });
+const call = (cwd, command) => evaluatePreToolUse({ cwd, host: "test", env, toolName: "Bash", toolInput: { command } });
+process.chdir(outside);
+grant(["--action", "git.push", "--scope", "time", "--minutes", "30", "--resource", app]);
+assert.equal(call(project, "git -C repos/app push origin feat/x").deny, false, "git -C from the workspace root: the app's grant");
+assert.equal(call(project, "cd repos/app && git push origin feat/x").deny, false, "cd then push: the app's grant");
+assert.equal(call(join(project, "repos"), "git -C app -C . push origin feat/x").deny, false, "-C options compose");
+assert.equal(call(project, "gh pr merge 5 -R acme/app --squash").deny, false, "gh -R names the app's clone");
+assert.equal(call(project, "gh pr merge 5 --repo=github.com/acme/app").deny, false, "--repo=host/owner/name");
+const other = call(app, "git -C ../lib push origin feat/x");
+assert.equal(other.code, "REMOTE_PUSH_DENIED", "a grant for app does not pay for a push to lib");
+const named = /--resource ([^\s`]+)/.exec(other.reason)?.[1];
+assert.ok(named, other.reason);
+assert.equal(resourceIdForWorktree(resolveWorktreeRoot(named)), resourceIdForWorktree(resolveWorktreeRoot(lib)), other.reason);
+assert.equal(call(app, "gh pr merge 7 -R acme/lib").code, "REMOTE_PUSH_DENIED", "gh -R acme/lib is lib's, wherever it runs");
+const both = call(project, "git -C repos/app push origin feat/x && git -C repos/lib push origin feat/y");
+assert.equal(both.code, "REMOTE_PUSH_DENIED", "two repositories need two grants");
+assert.deepEqual(both.missingApprovals, ["git.push"]);
+const unread = call(project, 'git -C "$REPO" push origin feat/x');
+assert.equal(unread.code, "REMOTE_PUSH_DENIED");
+assert.match(unread.reason, /could not tell which repository/);
+grant(["--action", "git.push", "--scope", "time", "--minutes", "30", "--resource", lib]);
+assert.equal(call(project, "git -C repos/app push origin feat/x && git -C repos/lib push origin feat/y").deny, false, "each repository has its grant");
 
 console.log("grant resource smoke ok");

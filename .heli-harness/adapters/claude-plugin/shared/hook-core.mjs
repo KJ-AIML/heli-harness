@@ -7,7 +7,7 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import {
 	resolveExecutionContext,
@@ -21,7 +21,8 @@ import {
 import { observeRuntimeCapability } from "./concurrency/attestation.mjs";
 import { resolveYolo, allowGitPushScoped, allowEnvWriteScoped } from "./concurrency/yolo-scope.mjs";
 import { sessionHoldsWriteLease, refreshLease } from "./concurrency/lease.mjs";
-import { findWorkspaceRoot, resolveWorktreeRoot } from "./concurrency/paths.mjs";
+import { findWorkspaceRoot, isDirectory, resolveWorktreeRoot } from "./concurrency/paths.mjs";
+import { listWorkspaceRepos } from "./concurrency/workspace-repos.mjs";
 import { consumeApplicableGrant, findUsableGrants } from "./concurrency/grant.mjs";
 import { hashText } from "./concurrency/ids.mjs";
 import { resourceIdForWorktree } from "./concurrency/resource-authority.mjs";
@@ -35,6 +36,7 @@ import {
 	commandWritesFiles,
 	evaluateCommandRules,
 	hardDenyReason,
+	remoteGitWriteLocations,
 	shellWriteTargets,
 } from "./command-policy.mjs";
 import { COMMAND_ANALYSIS_LIMITS, argvCommandText } from "./command-policy.mjs";
@@ -145,6 +147,18 @@ export function buildSessionContext(cwd, { host = "unknown", hookPayload = null,
 
 	if (ctx.concurrentMode) {
 		return appendSkillUsageBootstrap(buildConcurrentSessionContext(ctx, { env }));
+	}
+
+	if (!ctx.workspaceRoot) {
+		// Not a Heli workspace (no .heli/ binding or .heli-harness/ upward): no task state to resume and no grant store, so
+		// only the hard safety floor applies and approvals are advisory (see decidePreToolUse). Skills stay available.
+		const enforce = String(env.HELI_UNMANAGED || "").trim().toLowerCase() === "enforce";
+		return appendSkillUsageBootstrap([
+			"Heli-Harness plugin context: no Heli workspace here (no .heli/ or .heli-harness/ in this folder or above).",
+			enforce
+				? "HELI_UNMANAGED=enforce: hard denies (rm -rf, git reset --hard, ...) apply, and pushes and other approvals still need a Heli grant, which needs a Heli workspace (`heli link`)."
+				: "Only Heli's hard denies (rm -rf, git reset --hard, ...) and its self-protection apply; pushes and other approvals are not gated here. The user can run `heli link` to govern this folder.",
+		].join("\n"));
 	}
 
 	const lines = [
@@ -436,13 +450,15 @@ function taskRiskTier(ctx) {
  * sessionId. Keyed only when both are present: a payload without identity cannot
  * be trusted to dedupe, so it consumes as before.
  */
-function grantCallKey(ctx, action, env) {
+function grantCallKey(ctx, action, env, place = null) {
 	const payload = ctx?.hookPayload && typeof ctx.hookPayload === "object" ? ctx.hookPayload : null;
 	if (!payload) return null;
 	const toolCallId = String(payload.toolUseId || payload.tool_use_id || "").trim();
 	const hostSessionId = String(payload.sessionId || payload.session_id || "").trim();
 	if (!toolCallId || !hostSessionId) return null;
-	return hashText(`${hostSessionId}|${toolCallId}|${action}`);
+	// One call that pushes two repositories needs a grant for each: the key tells their uses apart.
+	const extra = place?.keyed ? `|${resourceIdForWorktree(place.worktree)}` : "";
+	return hashText(`${hostSessionId}|${toolCallId}|${action}${extra}`);
 }
 
 /**
@@ -450,25 +466,112 @@ function grantCallKey(ctx, action, env) {
  * the workspace root's (a repository nested in the workspace): a grant issued from the root would be for the root, and the
  * agent would be refused again. Empty otherwise, where the plain command already names the right resource.
  */
-function grantResourceFlag(ctx) {
-	const worktree = ctx.worktreeRoot;
-	if (!worktree || !ctx.workspaceRoot) return "";
-	if (resourceIdForWorktree(worktree) === resourceIdForWorktree(resolveWorktreeRoot(ctx.workspaceRoot))) return "";
+function grantResourceFlag(ctx, place = defaultPlace(ctx)) {
+	const worktree = place.worktree;
+	if (!worktree || !place.workspaceRoot) return "";
+	if (resourceIdForWorktree(worktree) === resourceIdForWorktree(resolveWorktreeRoot(place.workspaceRoot))) return "";
 	return ` --resource ${/^[\w@%+=:,./\\-]+$/.test(worktree) ? worktree : JSON.stringify(worktree)}`;
 }
 
+/**
+ * Where an approval is checked: the worktree its grant is for and the Heli workspace whose grant store holds that grant
+ * (null: no Heli workspace governs it). For most calls that is the folder the hook runs in; a remote git write is checked
+ * where it lands (see remoteWritePlaces).
+ */
+function defaultPlace(ctx) {
+	return { worktree: ctx.worktreeRoot || ctx.workspaceRoot, workspaceRoot: ctx.workspaceRoot || null, resolved: true, keyed: false };
+}
+
 /** `target`: what the call does beyond its action, for a grant with a constraint (see resolvePushTargets). */
-function grantRequest(ctx, action, env, target = null) {
+function grantRequest(ctx, action, env, target = null, place = defaultPlace(ctx)) {
 	return {
 		action,
 		sessionId: ctx.sessionId || null,
 		resource: {
 			type: "worktree",
-			id: resourceIdForWorktree(ctx.worktreeRoot || ctx.workspaceRoot),
+			id: resourceIdForWorktree(place.worktree),
 		},
 		target,
 		env,
 	};
+}
+
+// A here-document whose delimiter is not quoted (`<<EOF`, `<<-EOF`): bash runs `...` and $(...) in its body.
+const UNQUOTED_HEREDOC = /<<-?[ \t]*[A-Za-z_][\w-]*/;
+
+/**
+ * For a hard deny of text written through a here-document: when its delimiter is unquoted, the shell really runs the
+ * backticks and `$(...)` in the body (Markdown code spans are backticks), so the text is commands; say how to write it as data.
+ */
+function heredocHint(command) {
+	if (!UNQUOTED_HEREDOC.test(String(command ?? ""))) return "";
+	return "If this is text being written to a file: an unquoted here-document (`<<EOF`) makes the shell run every `...` and $(...) in its body, so this text would run. Quote the delimiter (`<<'EOF'`) or write the file with the file-editing tool.";
+}
+
+/** A `cd`/`git -C` word as a path, or null when only the shell could say where it points (`$DIR`, `~user`, `*`, `cd -`). */
+function literalDirectory(word, env) {
+	const text = String(word ?? "");
+	if (!text || text === "-" || /[$`*?[\]{}]/.test(text)) return null;
+	if (text === "~" || text.startsWith("~/")) {
+		const home = env.HOME || env.USERPROFILE;
+		return home ? `${home}${text.slice(1)}` : null;
+	}
+	return text.startsWith("~") ? null : text;
+}
+
+/** The first of `folders` with a remote whose URL ends in `owner/name` of `slug` (`gh -R owner/name`, `host/owner/name`). */
+function folderWithRemote(slug, folders) {
+	const parts = String(slug ?? "").toLowerCase().replace(/\.git$/, "").split("/").filter(Boolean);
+	if (parts.length < 2) return null;
+	const ownerName = parts.slice(-2).join("/");
+	for (const folder of folders) {
+		const remotes = gitOutput(folder, ["remote", "-v"]);
+		for (const line of String(remotes || "").split("\n")) {
+			const url = String(line.split(/\s+/)[1] || "").toLowerCase().replace(/\/+$/, "").replace(/\.git$/, "");
+			if (url.endsWith(`/${ownerName}`) || url.endsWith(`:${ownerName}`)) return folder;
+		}
+	}
+	return null;
+}
+
+/** The registered repositories of a Heli workspace, as absolute folders. */
+function workspaceRepoFolders(workspaceRoot, env) {
+	if (!workspaceRoot) return [];
+	try {
+		return listWorkspaceRepos(workspaceRoot, { env }).map((repo) => resolve(workspaceRoot, repo.path));
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Where a command's remote git writes land, one place per repository: the folder each runs in after the `cd`s before it and
+ * its `git -C` options, or for `gh`/`glab -R owner/name` the local clone (the folder's own repository, or one the workspace
+ * lists) with that remote. Its grant is the grant of that repository, found in the Heli workspace that holds it, whatever
+ * folder the agent's shell is in. A place Heli cannot read (`git -C "$DIR"`, a folder that does not exist, an -R with no
+ * local clone) is checked where the hook runs, as before, and marked unresolved.
+ */
+function remoteWritePlaces(commandPolicy, ctx, baseCwd, env) {
+	const here = { ...defaultPlace(ctx), resolved: false };
+	const places = new Map();
+	for (const location of remoteGitWriteLocations(commandPolicy.analysis)) {
+		let dir = baseCwd;
+		for (const word of location.dirs) {
+			const literal = literalDirectory(word, env);
+			dir = literal === null ? null : resolve(dir, literal);
+			if (dir === null) break;
+		}
+		if (dir && !isDirectory(dir)) dir = null;
+		if (dir && location.repo) {
+			const governing = findWorkspaceRoot(dir) || ctx.workspaceRoot;
+			dir = folderWithRemote(location.repo, [resolveWorktreeRoot(dir), ...workspaceRepoFolders(governing, env)]);
+		}
+		const place = dir ? { worktree: resolveWorktreeRoot(dir), workspaceRoot: findWorkspaceRoot(dir), resolved: true } : here;
+		places.set(resourceIdForWorktree(place.worktree), place);
+	}
+	if (!places.size) places.set(resourceIdForWorktree(here.worktree), here);
+	const keyed = places.size > 1;
+	return [...places.values()].map((place) => ({ ...place, keyed }));
 }
 
 /** git's trimmed output in a folder, or null when it fails. */
@@ -517,26 +620,42 @@ function resolvePushTargets(commandPolicy, ctx) {
  * action of the same call takes (one `once` grant pays for one action). null means no usable
  * grant is left for that action. Never consumes a use. `targets[i]` goes with `actions[i]`.
  */
-function findScopedGrants(ctx, actions, env = process.env, targets = []) {
-	if (!ctx?.workspaceRoot) return actions.map(() => null);
-	try {
-		return findUsableGrants(ctx.workspaceRoot, actions.map((action, index) => ({
-			...grantRequest(ctx, action, env, targets[index] ?? null),
-			callKey: grantCallKey(ctx, action, env),
-		})), { env });
-	} catch {
-		// Malformed local grant state fails closed (no grant).
-		return actions.map(() => null);
+function findScopedGrants(ctx, actions, env = process.env, targets = [], places = []) {
+	const found = actions.map(() => null);
+	// Each workspace's grant store is planned on its own (a once grant is counted against the requests of its own store).
+	const byWorkspace = new Map();
+	actions.forEach((action, index) => {
+		const place = places[index] ?? defaultPlace(ctx);
+		if (!place.workspaceRoot) return;
+		if (!byWorkspace.has(place.workspaceRoot)) byWorkspace.set(place.workspaceRoot, []);
+		byWorkspace.get(place.workspaceRoot).push(index);
+	});
+	for (const [workspaceRoot, indexes] of byWorkspace) {
+		try {
+			const planned = findUsableGrants(workspaceRoot, indexes.map((index) => {
+				const place = places[index] ?? defaultPlace(ctx);
+				return {
+					...grantRequest(ctx, actions[index], env, targets[index] ?? null, place),
+					callKey: grantCallKey(ctx, actions[index], env, place),
+				};
+			}), { env });
+			indexes.forEach((index, at) => {
+				found[index] = planned[at];
+			});
+		} catch {
+			// Malformed local grant state fails closed (no grant).
+		}
 	}
+	return found;
 }
 
 /** Consume one use; call only once the final decision is allow. */
-function consumeScopedGrant(ctx, action, env = process.env, target = null) {
-	if (!ctx?.workspaceRoot || !action) return null;
+function consumeScopedGrant(ctx, action, env = process.env, target = null, place = defaultPlace(ctx)) {
+	if (!place.workspaceRoot || !action) return null;
 	try {
-		return consumeApplicableGrant(ctx.workspaceRoot, {
-			...grantRequest(ctx, action, env, target),
-			callKey: grantCallKey(ctx, action, env),
+		return consumeApplicableGrant(place.workspaceRoot, {
+			...grantRequest(ctx, action, env, target, place),
+			callKey: grantCallKey(ctx, action, env, place),
 		});
 	} catch {
 		// Grant-store contention fails closed.
@@ -848,7 +967,7 @@ function decidePreToolUse({
 			code: "TIER_BLOCKED",
 			ruleId: commandPolicy.hardDenies[0].id,
 			ruleIds: commandPolicy.hardDenies.map((match) => match.id),
-			reason: commandPolicy.hardDenies.map(hardDenyReason).join("\n"),
+			reason: [...commandPolicy.hardDenies.map(hardDenyReason), heredocHint(rawCommand)].filter(Boolean).join("\n"),
 			ctx,
 		};
 	}
@@ -1020,20 +1139,28 @@ function decidePreToolUse({
 
 	// Approval stage: collect EVERY required approval and look grants up
 	// read-only. Grants are consumed only after the final decision is allow.
-	const requirements = [];
+	let requirements = [];
 	const resourceFlag = grantResourceFlag(ctx);
+	// Where the call's remote git writes land (null when it makes none): their grants are for those repositories.
+	const pushPlaces = commandPolicy?.gitPush ? remoteWritePlaces(commandPolicy, ctx, baseCwd, env) : null;
 	if (commandPolicy?.gitPush && !allowGitPushScoped(scope)) {
 		const remote = commandPolicy.remoteGitWrite || "git push";
 		const blocked = remote === "git push" ? "git push" : `${remote} (a remote git write, like git push)`;
-		const pushes = resolvePushTargets(commandPolicy, ctx);
-		requirements.push({
-			action: "git.push",
-			code: "REMOTE_PUSH_DENIED",
-			// For a grant limited to some branches (an approved run's); an unlimited grant ignores it.
-			target: { pushes },
-			reason:
-				`Heli-Harness blocks ${blocked} without scoped authority. Ask the user to run \`heli grant issue --action git.push --scope once${resourceFlag}\` in their own terminal. Emergency/debug overrides remain HELI_ALLOW_GIT_PUSH or YOLO.`,
-		});
+		for (const place of pushPlaces) {
+			const pushes = resolvePushTargets(commandPolicy, { ...ctx, worktreeRoot: place.worktree, workspaceRoot: place.workspaceRoot });
+			const where = pushPlaces.length > 1 || place.worktree !== defaultPlace(ctx).worktree ? ` to ${place.worktree}` : "";
+			const unread = place.resolved ? "" : " Heli could not tell which repository it writes (a `cd` or `git -C` it cannot read, or a `-R` repository with no local clone), so it checked the folder the command runs in; name the folder literally (`git -C <path> push`) if that is not the repository.";
+			requirements.push({
+				action: "git.push",
+				code: "REMOTE_PUSH_DENIED",
+				// For a grant limited to some branches (an approved run's); an unlimited grant ignores it.
+				target: { pushes },
+				place,
+				unmanaged: !place.workspaceRoot && place.resolved,
+				reason:
+					`Heli-Harness blocks ${blocked}${where} without scoped authority. Ask the user to run \`heli grant issue --action git.push --scope once${grantResourceFlag(ctx, place)}\` in their own terminal. Emergency/debug overrides remain HELI_ALLOW_GIT_PUSH or YOLO.${unread}`,
+			});
+		}
 	}
 	const namesEnvFile = (entry) => entry.normalized && namesSecretEnvFile(entry.normalized);
 	let envWrite;
@@ -1050,9 +1177,14 @@ function decidePreToolUse({
 		envWrite = paths.some(namesSecretEnvFile) || [...structuredEntries, ...shellEntries].some(namesEnvFile);
 	}
 	if (envWrite && !allowEnvWriteScoped(scope)) {
+		// Outside every Heli workspace: only when each `.env` file the call names is outside one too (by its resolved path).
+		const envEntries = [...structuredEntries, ...shellEntries].filter(namesEnvFile);
+		const envUnmanaged = !ctx.workspaceRoot && envEntries.length > 0 &&
+			envEntries.every((entry) => !findWorkspaceRoot(dirname(entry.normalized)));
 		requirements.push({
 			action: "env.write",
 			code: "ENV_WRITE_DENIED",
+			unmanaged: envUnmanaged,
 			reason:
 				`Heli-Harness blocks .env-style writes without scoped authority. Ask the user to run \`heli grant issue --action env.write --scope once${resourceFlag}\` in their own terminal.`,
 		});
@@ -1062,11 +1194,24 @@ function decidePreToolUse({
 			action: `command.approval.${match.id}`,
 			code: "TIER_APPROVAL_REQUIRED",
 			ruleId: match.id,
+			// Outside every Heli workspace only the built-in approvals apply (`git push --force`): unmanaged when the pushes are.
+			unmanaged: !ctx.workspaceRoot && (pushPlaces ?? []).every((place) => !place.workspaceRoot && place.resolved),
 			reason: approvalReason(match, { resourceFlag }),
 		});
 	}
+	// Outside every Heli workspace there is no grant store to ask, so an approval there could never be given: it is advisory
+	// (a notice) unless the user set HELI_UNMANAGED=enforce. T6 hard denies and Heli's self-protection above still apply.
+	const enforceUnmanaged = String(env.HELI_UNMANAGED || "").trim().toLowerCase() === "enforce";
+	const advisory = enforceUnmanaged ? [] : requirements.filter((requirement) => requirement.unmanaged);
+	if (advisory.length) requirements = requirements.filter((requirement) => !requirement.unmanaged);
 	// Planned as one set, so a grant that can pay for one approval is not counted for two.
-	const planned = findScopedGrants(ctx, requirements.map((requirement) => requirement.action), env, requirements.map((requirement) => requirement.target ?? null));
+	const planned = findScopedGrants(
+		ctx,
+		requirements.map((requirement) => requirement.action),
+		env,
+		requirements.map((requirement) => requirement.target ?? null),
+		requirements.map((requirement) => requirement.place ?? defaultPlace(ctx)),
+	);
 	const missing = requirements.filter((_, index) => !planned[index]);
 	if (missing.length) {
 		return {
@@ -1087,7 +1232,7 @@ function decidePreToolUse({
 	// Final decision is allow: consume one use of each approval now.
 	const appliedGrants = [];
 	for (const requirement of requirements) {
-		const grant = consumeScopedGrant(ctx, requirement.action, env, requirement.target ?? null);
+		const grant = consumeScopedGrant(ctx, requirement.action, env, requirement.target ?? null, requirement.place ?? defaultPlace(ctx));
 		if (!grant) {
 			return {
 				deny: true,
@@ -1120,10 +1265,15 @@ function decidePreToolUse({
 		}
 	}
 
+	const advisoryNotice = advisory.length
+		? `Heli-Harness: no Heli workspace here, so ${[...new Set(advisory.map((requirement) => requirement.action))].join(", ")} needs no Heli grant (advisory only; run \`heli link\` to govern this folder, or set HELI_UNMANAGED=enforce to keep asking).`
+		: null;
+	const notice = [ownershipDecision?.notice, advisoryNotice].filter(Boolean).join("\n");
 	return {
 		deny: false,
 		ctx,
-		...(ownershipDecision?.notice ? { notice: ownershipDecision.notice } : {}),
+		...(notice ? { notice } : {}),
+		...(advisory.length ? { advisory: advisory.map((requirement) => requirement.action) } : {}),
 		...(ownershipDecision?.governance ? { governance: ownershipDecision.governance } : {}),
 		...(ownershipDecision?.code ? { code: ownershipDecision.code } : {}),
 		...(continuation ? { continuation } : {}),
