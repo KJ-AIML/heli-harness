@@ -66,7 +66,8 @@ for (const command of ["rm -rf build", "git reset --hard", "heli grant issue --a
 assert.equal(call(plain, "git push origin main", { HELI_UNMANAGED: "enforce" }).code, "REMOTE_PUSH_DENIED");
 
 // A push that lands in a Heli workspace is checked there, from wherever it is run, and its grant works.
-const into = call(plain, `git -C ${app} push origin main`);
+// Single quotes: a Windows path has backslashes, which a POSIX shell (and the hook's parser) would read as escapes.
+const into = call(plain, `git -C '${app}' push origin main`);
 assert.equal(into.code, "REMOTE_PUSH_DENIED");
 assert.match(into.reason, /--resource /);
 const old = process.cwd();
@@ -79,7 +80,7 @@ try {
 	console.log = quiet;
 	process.chdir(old);
 }
-assert.equal(call(plain, `git -C ${app} push origin main`).deny, false, "the workspace's grant pays for it");
+assert.equal(call(plain, `git -C '${app}' push origin main`).deny, false, "the workspace's grant pays for it");
 assert.equal(call(plain, `cd ${app} && git push origin main`).deny, false);
 // A place Heli cannot read is not advisory: it might be a workspace.
 assert.equal(call(plain, 'git -C "$TARGET" push origin main').code, "REMOTE_PUSH_DENIED");
