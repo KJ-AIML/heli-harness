@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.12.1 - Field-report fixes
+
+### Fixed
+
+- `--minutes N` alone issues a time grant (it used to print `scope: once`), and `--scope session` picks the active agent session instead of failing with `GRANT_SESSION_REQUIRED`.
+- A push is checked against the repository it writes (`cd` chains, `git -C`, `gh/glab -R`), not the hook's working directory; one grant per repository written. This also closes a gap where one repository's grant paid for `git -C ../other push`.
+- `git tag` listing forms (`-l`, `--list`, `--sort`, `--format`) and the exact help forms of privilege commands (`--help`, `-h`) are read-only.
+- The heredoc deny message explains why an unquoted `<<EOF` is blocked (the shell runs its backticks) and suggests a quoted delimiter.
+
+### Changed
+
+- Outside a Heli workspace, push approvals are advisory: the hook notes them instead of blocking a push that no grant could lift there (`heli grant issue` fails with `WORKSPACE_NOT_FOUND` outside a workspace). `HELI_UNMANAGED=enforce` keeps the old behaviour. Hard denies (`rm -rf`, agent-run privilege commands) still apply everywhere.
+
+### Design
+
+- `docs/design/field-report-2026-12.md`: settle grants after the command runs (refund on positive evidence of failure), plan-level grants for listed merges and branches, skills surfaced at the moment they apply, and a cross-project case baseline.
+
 ## v0.12.0 - Approved runs
 
 ### Added

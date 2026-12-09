@@ -1,4 +1,4 @@
-# Cursor Install — Heli v0.12.0
+# Cursor Install — Heli v0.12.1
 
 ## Project setup
 
