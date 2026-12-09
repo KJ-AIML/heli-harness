@@ -168,9 +168,9 @@ heli grant list
 heli grant revoke <grant-id>
 ```
 
-Grants are bounded by action and resource, and optionally by host session (`--scope session`), time (`--minutes`), a single use (`--scope once`) or one checkout (`--execution`). Each matched T5 rule needs its own grant, and a grant is used up only when the call is finally allowed. T6 hard-deny rules — including Heli's built-in floor — remain non-grantable.
+Grants are bounded by action and resource, and optionally by host session (`--scope session`; without `--session` it is the agent session most recently active there), time (`--minutes N`, which alone means `--scope time`), a single use (`--scope once`) or one checkout (`--execution`). Each matched T5 rule needs its own grant, and a grant is used up only when the call is finally allowed. T6 hard-deny rules — including Heli's built-in floor — remain non-grantable.
 
-A grant is for the worktree of the folder you run `heli grant issue` in (or name with `--resource <folder>`). In a workspace that holds other git repositories, a deny from a nested repository prints the `--resource` it needs, so the suggested command works from any terminal; `--resource workspace` covers every resource of the workspace.
+A grant is for the worktree of the folder you run `heli grant issue` in (or name with `--resource <folder>`). In a workspace that holds other git repositories, a deny from a nested repository prints the `--resource` it needs, so the suggested command works from any terminal; `--resource workspace` covers every resource of the workspace. A push is checked against the repository it writes (after its `cd`s and `git -C`, or the clone a `gh -R owner/name` names), whatever folder the agent's shell is in. Outside every Heli workspace there is no grant store, so approvals there are advisory notices (T6 hard denies still apply); set `HELI_UNMANAGED=enforce` to keep them enforced.
 
 Project-controlled files may narrow trusted policy, but cannot silently elevate the built-in/user ceiling.
 
