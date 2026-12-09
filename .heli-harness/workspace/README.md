@@ -1,6 +1,6 @@
 # Workspace Metadata
 
-**Current release:** `v0.12.0`
+**Current release:** `v0.12.1`
 
 ## Linked projects
 

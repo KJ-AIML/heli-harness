@@ -1,9 +1,9 @@
-# Kimi Code CLI Install — Heli v0.12.0
+# Kimi Code CLI Install — Heli v0.12.1
 
 ## Project setup
 
 ```bash
-npm install -g github:KJ-AIML/heli-harness#v0.12.0
+npm install -g github:KJ-AIML/heli-harness#v0.12.1
 heli setup
 cd /path/to/project
 heli link
