@@ -81,7 +81,7 @@ try {
 	process.chdir(old);
 }
 assert.equal(call(plain, `git -C '${app}' push origin main`).deny, false, "the workspace's grant pays for it");
-assert.equal(call(plain, `cd ${app} && git push origin main`).deny, false);
+assert.equal(call(plain, `cd '${app}' && git push origin main`).deny, false);
 // A place Heli cannot read is not advisory: it might be a workspace.
 assert.equal(call(plain, 'git -C "$TARGET" push origin main').code, "REMOTE_PUSH_DENIED");
 // A .env inside a workspace written from outside is not advisory either.
